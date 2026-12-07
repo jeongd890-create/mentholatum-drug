@@ -6,7 +6,7 @@ import re
 import subprocess
 import tempfile
 import zipfile
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import openpyxl
 import pandas as pd
@@ -42,19 +42,41 @@ def parse_yyyymmdd(val) -> datetime.datetime:
     return datetime.datetime.today()
 
 
+def _to_int_or_none(val) -> Optional[int]:
+    """숫자 또는 숫자형 문자열을 안전하게 int로 변환 (문자열/공란/오류값은 None 반환)"""
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if math.isnan(val) or math.isinf(val):
+            return None
+        return int(round(float(val)))
+    s = str(val).strip().replace(",", "")
+    if not s or s.startswith("#") or s.upper() in ("X", "NONE", "NAN", "확인필요"):
+        return None
+    try:
+        num = float(s)
+        if math.isnan(num) or math.isinf(num):
+            return None
+        return int(round(num))
+    except ValueError:
+        return None
+
+
 def _parse_price_cell(val):
     """공급가 셀 파싱: 숫자면 int 반환, 'X'/'x' 등 미취급 표기면 'X' 반환"""
     if val is None:
         return "X"
     if isinstance(val, (int, float)):
+        if math.isnan(val) or math.isinf(val):
+            return "X"
         return int(round(float(val)))
     s = str(val).strip()
     if s.upper() == "X" or s == "":
         return "X"
-    try:
-        return int(round(float(s.replace(",", ""))))
-    except ValueError:
-        return "X"
+    num = _to_int_or_none(s)
+    return num if num is not None else "X"
 
 
 def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFrame]:
@@ -69,17 +91,16 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
     # 1. 거래처코드 매핑
     ws_code = wb_val["거래처코드"]
     bill_to_name_map: Dict[int, str] = {}
-    ship_to_info_map: Dict[int, Tuple[str, str]] = {}  # ship_to -> (거래처명, 센터/배송지 구분)
+    ship_to_info_map: Dict[int, Tuple[str, str]] = {}
     ship_to_count_by_bill: Dict[int, set] = {}
 
     for r in range(2, ws_code.max_row + 1):
         cust_nm = ws_code.cell(r, 2).value
-        b_cd = ws_code.cell(r, 3).value
+        b_int = _to_int_or_none(ws_code.cell(r, 3).value)
         center_nm = ws_code.cell(r, 5).value
-        s_cd = ws_code.cell(r, 6).value
+        s_int = _to_int_or_none(ws_code.cell(r, 6).value)
 
-        if b_cd is not None and cust_nm:
-            b_int = int(float(b_cd))
+        if b_int is not None and cust_nm:
             c_clean = str(cust_nm).strip()
             if b_int == 86030001:
                 bill_to_name_map[b_int] = "백제약품"
@@ -88,8 +109,7 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
             else:
                 bill_to_name_map[b_int] = c_clean
 
-            if s_cd is not None:
-                s_int = int(float(s_cd))
+            if s_int is not None:
                 ship_to_count_by_bill.setdefault(b_int, set()).add(s_int)
                 ship_to_info_map[s_int] = (
                     bill_to_name_map[b_int],
@@ -110,17 +130,17 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
     pub_price_map: Dict[str, object] = {}
 
     for r in range(5, ws_price.max_row + 1):
-        pcode_raw = ws_price.cell(r, 10).value  # J열: 상품코드
+        pcode_raw = ws_price.cell(r, 10).value
         if not pcode_raw:
             continue
         pcode_s = str(pcode_raw).strip()
-        box_val = ws_price.cell(r, 11).value or ws_price.cell(r, 4).value
-        pack_map[pcode_s] = int(float(box_val)) if isinstance(box_val, (int, float)) and box_val > 0 else 1
+        box_val = _to_int_or_none(ws_price.cell(r, 11).value) or _to_int_or_none(ws_price.cell(r, 4).value)
+        pack_map[pcode_s] = box_val if box_val and box_val > 0 else 1
 
-        zpk_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 5).value)    # E열: ZPK Price
-        whs_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 6).value)    # F열: WHS
-        pharm_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 7).value)  # G열: 약국벤더
-        pub_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 8).value)    # H열: 보건소
+        zpk_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 5).value)
+        whs_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 6).value)
+        pharm_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 7).value)
+        pub_price_map[pcode_s] = _parse_price_cell(ws_price.cell(r, 8).value)
 
     # 3. 상품 마스터 매핑
     ws_prod = wb_val["상품"]
@@ -146,15 +166,13 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
             if str(ws_v.cell(r, 1).value or "").strip() == "합계":
                 continue
 
-            pcode = ws_v.cell(r, 8).value
-            if not pcode or str(pcode).startswith("="):
+            pcode_raw = ws_v.cell(r, 8).value
+            if not pcode_raw or str(pcode_raw).startswith("="):
                 continue
-            pcode = str(pcode).strip()
+            pcode = str(pcode_raw).strip()
 
-            sales_qty = ws_v.cell(r, 11).value
-            promo_qty = ws_v.cell(r, 12).value
-            sales_qty = int(float(sales_qty)) if isinstance(sales_qty, (int, float)) else 0
-            promo_qty = int(float(promo_qty)) if isinstance(promo_qty, (int, float)) else 0
+            sales_qty = _to_int_or_none(ws_v.cell(r, 11).value) or 0
+            promo_qty = _to_int_or_none(ws_v.cell(r, 12).value) or 0
 
             if sales_qty <= 0 and promo_qty <= 0:
                 continue
@@ -166,13 +184,20 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
             if ddt is None or isinstance(ddt, str):
                 ddt = tomorrow_int
 
-            # 모든 3개 주문입력 시트에서 E열=BILL TO, F열=SHIP TO 공통 구조
-            bill_raw = ws_v.cell(r, 5).value
-            ship_raw = ws_v.cell(r, 6).value
-            if bill_raw is None:
+            bill_to = _to_int_or_none(ws_v.cell(r, 5).value)
+            ship_to = _to_int_or_none(ws_v.cell(r, 6).value)
+
+            # BILL TO 코드가 누락되거나 텍스트인 경우 거래처명/SHIP TO로 역추적 시도
+            if bill_to is None:
+                cand_name = str(ws_v.cell(r, 4).value or ws_v.cell(r, 5).value or "").strip()
+                for b_k, b_v in bill_to_name_map.items():
+                    if b_v == cand_name:
+                        bill_to = b_k
+                        break
+            if bill_to is None:
                 continue
-            bill_to = int(float(bill_raw))
-            ship_to = int(float(ship_raw)) if ship_raw is not None else bill_to
+            if ship_to is None:
+                ship_to = bill_to
 
             if sh_name == "Others_주문입력":
                 cust_name = str(ws_v.cell(r, 4).value or bill_to_name_map.get(bill_to, "")).strip()
@@ -180,14 +205,14 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
             else:
                 cust_name, center_name = ship_to_info_map.get(
                     ship_to,
-                    (bill_to_name_map.get(bill_to, ""), str(ws_v.cell(r, 5).value or "").strip()),
+                    (bill_to_name_map.get(bill_to, ""), ""),
                 )
                 if bill_to == 86030001:
                     cust_name = "백제약품"
                 elif bill_to == 86049000:
                     cust_name = "지오영"
 
-            # 채널 기준 단가 조회 ('X' 미취급 여부 동시 확인)
+            # 채널 기준 단가 조회
             if sh_name == "ZPK_주문입력" or bill_to == 86020000:
                 master_price = zpk_price_map.get(pcode, "X")
             elif sh_name == "WHS_주문입력":
@@ -198,11 +223,11 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
                 else:
                     master_price = pharm_price_map.get(pcode, "X")
 
-            raw_price = ws_v.cell(r, 13).value
+            raw_price_num = _to_int_or_none(ws_v.cell(r, 13).value)
             is_invalid_x_order = False
 
-            if isinstance(raw_price, (int, float)) and raw_price > 0:
-                unit_price = int(round(float(raw_price)))
+            if raw_price_num is not None and raw_price_num > 0:
+                unit_price = raw_price_num
             elif isinstance(master_price, int) and master_price > 0:
                 unit_price = master_price
             else:
@@ -210,17 +235,12 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
                 if sales_qty > 0:
                     is_invalid_x_order = True
 
-            pack_size = ws_v.cell(r, 10).value
-            pack_size = (
-                int(float(pack_size))
-                if isinstance(pack_size, (int, float)) and pack_size > 0
-                else pack_map.get(pcode, 1)
-            )
+            pack_size = _to_int_or_none(ws_v.cell(r, 10).value)
+            pack_size = pack_size if (pack_size is not None and pack_size > 0) else pack_map.get(pcode, 1)
             pname = prod_name_map.get(pcode, str(ws_v.cell(r, 9).value or pcode).strip())
 
             is_zpk = (sh_name == "ZPK_주문입력") or (bill_to == 86020000) or (cust_name.upper() == "ZPK")
 
-            # 백제약품·지오영 및 복수 배송지 거래처(예: 굿헬스팜)는 배송지별 분리 발행
             has_multi_ship = len(ship_to_count_by_bill.get(bill_to, set())) > 1
             if bill_to in (86030001, 86049000) or has_multi_ship:
                 group_key = f"{bill_to}_{ship_to}"
@@ -286,19 +306,21 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
 
     df_all = pd.DataFrame(records)
 
-    # 5. 수주업로드_서식 캐시값 교차 검증용 로드
+    # 5. 수주업로드_서식 캐시값 교차 검증용 로드 (활성여부 Q열 == 1인 행 기준)
     ws_up = wb_val["수주업로드_서식"]
     up_rows = []
     for r in range(2, ws_up.max_row + 1):
-        b_val = ws_up.cell(r, 4).value
-        q_val = ws_up.cell(r, 10).value
-        a_val = ws_up.cell(r, 12).value
-        if b_val and isinstance(q_val, (int, float)) and q_val > 0:
+        active_val = _to_int_or_none(ws_up.cell(r, 17).value)
+        b_val = _to_int_or_none(ws_up.cell(r, 4).value)
+        q_val = _to_int_or_none(ws_up.cell(r, 10).value)
+        a_val = _to_int_or_none(ws_up.cell(r, 12).value) or 0
+        if (active_val == 1 or (active_val is None and b_val and q_val and q_val > 0)) and b_val and q_val and q_val > 0:
+            s_val = _to_int_or_none(ws_up.cell(r, 6).value) or b_val
             up_rows.append({
-                "bill_to": int(float(b_val)),
-                "ship_to": int(float(ws_up.cell(r, 6).value or b_val)),
-                "qty": int(float(q_val)),
-                "amount": int(round(float(a_val or 0))),
+                "bill_to": b_val,
+                "ship_to": s_val,
+                "qty": q_val,
+                "amount": a_val,
             })
     df_upload_cache = pd.DataFrame(up_rows)
     return df_all, df_upload_cache
@@ -368,7 +390,7 @@ def fill_statement_workbook(template_path: str, group_df: pd.DataFrame) -> Tuple
             amt = qty * price
 
             ws.cell(r, 1).value = p_idx * max_slots + idx + 1
-            ws.cell(r, 2).value = None  # 제품코드 미기입
+            ws.cell(r, 2).value = None
             ws.cell(r, 3).value = item["pname"]
             ws.cell(r, 9).value = int(item["pack_size"])
             ws.cell(r, 11).value = qty
