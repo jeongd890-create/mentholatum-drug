@@ -24,6 +24,8 @@ HEALTH_CENTER_CLIENTS = {
     "이지젠",
 }
 
+_PRICE_REF_RE = re.compile(r"!?\$?[A-Z]{1,3}\$?(\d+)$")
+
 
 def parse_yyyymmdd(val) -> datetime.datetime:
     """수주일자/납품일자(20261207 또는 datetime)를 datetime 객체로 변환"""
@@ -72,16 +74,33 @@ def _parse_price_cell(val):
     return num if num is not None else "X"
 
 
+def _resolve_pcode(val_cell, formula_cell, price_row_to_code: Dict[int, str]) -> Optional[str]:
+    """H열 상품코드 추출 (캐시값 우선, 수식 참조 행 fallback)"""
+    v = val_cell.value
+    if v is not None and not str(v).startswith("="):
+        s = str(v).strip()
+        if s:
+            return s
+    f = formula_cell.value
+    if isinstance(f, str) and f.startswith("="):
+        m = _PRICE_REF_RE.search(f.strip())
+        if m:
+            row_num = int(m.group(1))
+            if row_num in price_row_to_code:
+                return price_row_to_code[row_num]
+    return None
+
+
 def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
-    거래처별_주문입력_및_수주업로드_약국_완성본_5.xlsx 구조 기준:
-    1) ZPK_주문입력, WHS_주문입력 (D열=BILL TO, E열=센터명, F열=SHIP TO, G열=배송지명)
-       Others_주문입력 (D열=거래처명, E열=BILL TO, F열=SHIP TO, G열=배송지명)
-       시트의 양수 주문 추출
-    2) Drug 공급가 (2026년 11월 1일) 시트 기준 채널별 단가 검증 (미취급 'X' 품목 오입력 감지 포함)
-    3) 수주업로드_서식 시트 캐시값과 교차 검증용 데이터 반환
+    거래처별_주문입력_및_수주업로드_약국_최종 전달본_합계고정-v2.xlsx 구조 기준:
+    - 1행: 헤더, 2행: 합계 고정행(스킵), 3행~: 주문 데이터
+    - ZPK_주문입력, WHS_주문입력 (D열=BILL TO, E열=센터명, F열=SHIP TO, G열=배송지명)
+    - Others_주문입력 (D열=거래처명, E열=BILL TO, F열=SHIP TO, G열=배송지명)
+    - Drug 공급가 (2026년 11월 1일) 시트 기준 채널별 단가 검증
     """
     wb_val = openpyxl.load_workbook(io.BytesIO(excel_bytes), data_only=True)
+    wb_frm = openpyxl.load_workbook(io.BytesIO(excel_bytes), data_only=False)
 
     # 1. customer 및 거래처코드 매핑
     customer_name_map: Dict[int, str] = {}
@@ -132,12 +151,15 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
     whs_price_map: Dict[str, object] = {}
     pharm_price_map: Dict[str, object] = {}
     pub_price_map: Dict[str, object] = {}
+    price_row_to_code: Dict[int, str] = {}
 
     for r in range(5, ws_price.max_row + 1):
         pcode_raw = ws_price.cell(r, 10).value  # J열: 상품코드
         if not pcode_raw:
             continue
         pcode_s = str(pcode_raw).strip()
+        price_row_to_code[r] = pcode_s
+
         box_val = _to_int_or_none(ws_price.cell(r, 11).value) or _to_int_or_none(ws_price.cell(r, 4).value)
         pack_map[pcode_s] = box_val if box_val and box_val > 0 else 1
 
@@ -155,7 +177,7 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
         if pc and pn:
             prod_name_map[str(pc).strip()] = str(pn).strip()
 
-    # 4. 3개 주문입력 시트 순회
+    # 4. 3개 주문입력 시트 순회 (2행 합계 고정행 제외, 3행부터 시작)
     order_sheets = ["WHS_주문입력", "Others_주문입력", "ZPK_주문입력"]
     records: List[dict] = []
     today_int = int(datetime.datetime.today().strftime("%Y%m%d"))
@@ -165,15 +187,15 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
         if sh_name not in wb_val.sheetnames:
             continue
         ws_v = wb_val[sh_name]
+        ws_f = wb_frm[sh_name]
 
-        for r in range(2, ws_v.max_row + 1):
+        for r in range(3, ws_v.max_row + 1):
             if str(ws_v.cell(r, 1).value or "").strip() == "합계":
                 continue
 
-            pcode_raw = ws_v.cell(r, 8).value
-            if not pcode_raw or str(pcode_raw).startswith("="):
+            pcode = _resolve_pcode(ws_v.cell(r, 8), ws_f.cell(r, 8), price_row_to_code)
+            if not pcode:
                 continue
-            pcode = str(pcode_raw).strip()
 
             sales_qty = _to_int_or_none(ws_v.cell(r, 11).value) or 0
             promo_qty = _to_int_or_none(ws_v.cell(r, 12).value) or 0
@@ -357,11 +379,7 @@ def load_orders_from_excel(excel_bytes: bytes) -> Tuple[pd.DataFrame, pd.DataFra
 
 
 def fill_statement_workbook(template_path: str, group_df: pd.DataFrame) -> Tuple[bytes, dict]:
-    """
-    단일 거래처(또는 단일 센터)의 주문 데이터만 격리하여 거래명세서 엑셀을 채우고
-    수량/공급가액 총계 더블체크 결과를 반환합니다.
-    (출력 PDF에 제품코드는 기입하지 않음)
-    """
+    """단일 거래처/센터 주문 데이터로 거래명세서 엑셀 생성 및 총계 더블체크"""
     wb = openpyxl.load_workbook(template_path)
     base_ws = wb.worksheets[0]
 
@@ -459,7 +477,7 @@ def fill_statement_workbook(template_path: str, group_df: pd.DataFrame) -> Tuple
 
 
 def convert_xlsx_to_pdf(xlsx_bytes: bytes, base_filename: str) -> bytes:
-    """LibreOffice Headless를 호출하여 스타일·이미지가 보존된 PDF 바이트 생성"""
+    """LibreOffice Headless로 PDF 생성"""
     with tempfile.TemporaryDirectory() as tmpdir:
         safe_name = re.sub(r'[\\/*?:"<>|]', "_", base_filename)
         xlsx_path = os.path.join(tmpdir, f"{safe_name}.xlsx")
@@ -490,9 +508,7 @@ def convert_xlsx_to_pdf(xlsx_bytes: bytes, base_filename: str) -> bytes:
 def generate_all_statements_zip(
     order_excel_bytes: bytes, template_path: str
 ) -> Tuple[bytes, pd.DataFrame, List[dict]]:
-    """
-    전체 거래처·센터별 거래명세서 PDF를 일괄 생성하고 ZIP 아카이브와 더블체크 리포트를 반환
-    """
+    """전체 거래처·센터별 거래명세서 PDF 일괄 생성 및 ZIP 반환"""
     df_all, df_upload_cache = load_orders_from_excel(order_excel_bytes)
     if df_all.empty:
         return b"", pd.DataFrame(), []
